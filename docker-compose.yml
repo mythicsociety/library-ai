@@ -1,0 +1,54 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: library-ai-db-1
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_DB=library_ai
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+    ports:
+      - "5432:5432"
+
+  ocr-broker:
+    image: redis:latest
+    container_name: ocr-broker
+    ports:
+      - "6379:6379"
+
+  ocr-worker:
+    build:
+      context: ./app
+    # container_name: ocr-worker-1  <-- REMOVED THIS LINE TO ALLOW SCALING
+    depends_on:
+      - ocr-broker
+    volumes:
+      - nas-library-bk:/library
+    environment:
+      REDIS_HOST: ocr-broker
+    # CORRECTED THE COMMAND TO POINT TO THE CELERY APP OBJECT
+    command: celery -A tasks.celery_app worker --loglevel=info --concurrency=8
+
+  flower:
+    build:
+      context: ./app
+    container_name: flower-dashboard
+    depends_on:
+      - ocr-broker
+    ports:
+      - "5555:5555"
+    # --- ADD THESE TWO LINES ---
+    environment:
+      REDIS_HOST: ocr-broker
+    # -------------------------
+    command: celery -A tasks.celery_app flower
+
+volumes:
+  postgres_data:
+  nas-library-bk:
+    driver_opts:
+      type: cifs
+      device: //192.168.0.106/public/MSDLC/MSDLC/docfile/bk
+      o:
+        username=Admin,password=Nrupatunga@1909,vers=3.0

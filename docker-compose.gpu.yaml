@@ -1,0 +1,46 @@
+# D:\library-ai\docker-compose.gpu.yml
+services:
+  ocr-broker:
+    image: redis:latest
+    container_name: ocr-broker
+    ports:
+      - "6379:6379"
+
+  flower:
+    build:
+      context: ./app
+      dockerfile: Dockerfile.gpu
+    container_name: flower-dashboard
+    depends_on:
+      - ocr-broker
+    ports:
+      - "5555:5555"
+    command: celery -A tasks flower
+
+  ocr-worker-gpu:
+    build:
+      context: ./app
+      dockerfile: Dockerfile.gpu
+    container_name: ocr-worker-gpu-1
+    depends_on:
+      - ocr-broker
+    volumes:
+      - nas-library-bk:/library
+    environment:
+      REDIS_HOST: ocr-broker
+    command: celery -A tasks worker -E --loglevel=info --concurrency=4
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  nas-library-bk:
+    driver_opts:
+      type: cifs
+      device: //192.168.0.106/public/MSDLC/MSDLC/docfile/bk
+      o:
+        username=Admin,password=Nrupatunga@1909,vers=3.0

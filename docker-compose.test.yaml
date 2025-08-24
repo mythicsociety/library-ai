@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  nas-tester:
+    image: python:3.9-slim
+    volumes:
+      # This refers to the named volume defined at the bottom
+      - nas-data:/data
+    command: >
+      sh -c "
+        echo '--- Starting Docker NAS Access Test ---';
+        echo 'Testing path: /data';
+        if [ -d '/data' ]; then
+          echo '✅ SUCCESS: Mount point /data exists.';
+          echo 'Listing contents of /data:';
+          ls -lA /data | head -n 5;
+          echo 'Attempting to write file...';
+          echo 'Hello from Docker!' > /data/docker_test_write.txt;
+          if [ -f '/data/docker_test_write.txt' ]; then
+            echo '✅ SUCCESS: File written to /data/docker_test_write.txt.';
+            echo 'Cleaning up...';
+            rm /data/docker_test_write.txt;
+            echo '--- ✅ ALL DOCKER TESTS PASSED! ---';
+          else
+            echo '❌ FAILURE: Could not write file to /data.';
+          fi
+        else
+          echo '❌ FAILURE: The NAS volume is not mounted correctly at /data.';
+        fi
+      "
+
+# This section tells Docker HOW to connect to the NAS
+volumes:
+  nas-data:
+    driver_opts:
+      type: cifs
+      # The full path to the folder, using forward slashes
+      device: //192.168.0.106/public/MSDLC/MSDLC/docfile/bk/English/test_batch_nas
+      o:
+        # Your specific credentials
+        username=Admin,password=Nrupatunga@1909,vers=3.0
