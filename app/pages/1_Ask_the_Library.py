@@ -1,127 +1,107 @@
+# D:\library-ai\app\pages\1_Ask_the_Library.py
 import streamlit as st
+import psycopg2
+import google.generativeai as genai
+import cohere  # <-- ADDED COHERE
 import os
-import re
-import groq
+from pgvector.psycopg2 import register_vector
 
-# --- CONFIGURATION ---
-OCR_OUTPUT_DIR = "D:\\MSDLC\\MSDLC\\docfile\\bk\\ocr_out\\English"
-
-# --- CORRECT & SECURE API KEY HANDLING ---
+# --- CONFIGURATION & API KEY HANDLING ---
 try:
-    GROQ_API_KEY = st.secrets["GROQ_API_KEY"]
+    GOOGLE_API_KEY = st.secrets["GOOGLE_API_KEY"]
+    COHERE_API_KEY = st.secrets["COHERE_API_KEY"] # <-- GET COHERE KEY
+    genai.configure(api_key=GOOGLE_API_KEY)
+    co = cohere.Client(COHERE_API_KEY) # <-- INITIALIZE COHERE CLIENT
 except (KeyError, FileNotFoundError):
-    st.error("API key 'GROQ_API_KEY' not found. Please add it to your .streamlit/secrets.toml file.")
+    st.error("API keys for Google and Cohere not found. Please add them to your .streamlit/secrets.toml file.")
     st.stop()
-# -----------------------------------------
 
-# --- CORE FUNCTIONS (Optimized for Streamlit) ---
+DB_NAME = os.getenv("POSTGRES_DB", "library_ai")
+DB_USER = os.getenv("POSTGRES_USER", "user")
+DB_PASSWORD = os.getenv("POSTGRES_PASSWORD", "password")
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = os.getenv("DB_PORT", "5432")
+# ---------------------
 
-@st.cache_data
-def get_all_chunks(ocr_dir):
-    """Reads all text files once and splits them into chunks."""
-    all_text_chunks = []
-    for filename in os.listdir(ocr_dir):
-        if filename.endswith(".txt"):
-            try:
-                with open(os.path.join(ocr_dir, filename), 'r', encoding='utf-8') as f:
-                    content = f.read()
-                    paragraphs = [p.strip() for p in re.split(r'\n\s*\n', content) if len(p.strip()) > 100]
-                    for i, p in enumerate(paragraphs):
-                        all_text_chunks.append({
-                            "source": f"{filename} (paragraph ~{i+1})",
-                            "text": p
-                        })
-            except Exception as e:
-                st.error(f"Error reading {filename}: {e}")
-    return all_text_chunks
+st.set_page_config(layout="wide", page_title="Ask the Library")
+st.title("📚 Ask the Library")
+st.markdown("Ask a question in English or Kannada about the library's collection.")
 
-def retrieve_relevant_chunks(question, all_chunks, max_results=5):
-    """Searches through pre-loaded chunks for the most relevant ones."""
-    query_words = set(re.findall(r'\b\w{4,}\b', question.lower()))
-    
-    scored_chunks = []
-    for chunk in all_chunks:
-        score = 0
-        matched_words = set()
-        chunk_lower = chunk["text"].lower()
-        for word in query_words:
-            if word in chunk_lower:
-                score += 1
-                matched_words.add(word)
-        
-        if score > 0:
-            chunk['score'] = score + (len(matched_words) / len(query_words))
-            scored_chunks.append(chunk)
-
-    scored_chunks.sort(key=lambda x: x["score"], reverse=True)
-    return scored_chunks[:max_results]
-
-def build_prompt(question, chunks):
-    context_str = ""
-    for i, chunk in enumerate(chunks):
-        context_str += f"--- START OF SOURCE [{i+1}] ---\n"
-        context_str += f"Source File: {chunk['source']}\n"
-        context_str += f"Content:\n{chunk['text']}\n"
-        context_str += f"--- END OF SOURCE [{i+1}] ---\n\n"
-    
-    prompt = f"""
-    You are a helpful library assistant. Your task is to answer the user's question based *only* on the provided text sources. Do not use any outside knowledge.
-
-    When you form your answer, you MUST cite the sources you used. Cite a source by using the format ``, where X is the source number. For example, if you use information from "SOURCE [1]", you must add `` at the end of that sentence.
-
-    Here are the sources:
-    {context_str}
-
-    Here is the user's question:
-    "{question}"
-
-    Please provide a clear, concise answer based strictly on the text above, with citations. If the provided text does not contain the answer, state that clearly.
-    """
-    return prompt
-
-def generate_answer(prompt):
-    """Uses the Groq API to generate an answer."""
+@st.cache_resource
+def get_db_connection():
     try:
-        client = groq.Groq(api_key=GROQ_API_KEY)
-        chat_completion = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
-            model="llama3-8b-8192",
+        conn = psycopg2.connect(
+            dbname=DB_NAME, user=DB_USER, password=DB_PASSWORD, host=DB_HOST, port=DB_PORT
         )
-        return chat_completion.choices[0].message.content
+        register_vector(conn)
+        return conn
+    except psycopg2.OperationalError as e:
+        st.error(f"Database connection failed: {e}")
+        return None
+
+conn = get_db_connection()
+if conn is None:
+    st.stop()
+
+def retrieve_relevant_chunks(user_query, num_chunks=15):
+    # This function remains the same, using Google for embeddings
+    try:
+        response = genai.embed_content(
+            model="models/text-embedding-004",
+            content=user_query,
+            task_type="RETRIEVAL_QUERY"
+        )
+        query_embedding = response['embedding']
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT content, source FROM documents ORDER BY embedding <-> CAST(%s AS vector) LIMIT %s",
+                (query_embedding, num_chunks)
+            )
+            results = cur.fetchall()
+        return results
     except Exception as e:
-        return f"An error occurred with the API call: {e}"
+        st.error(f"An error occurred during vector search: {e}")
+        return []
 
-# --- STREAMLIT APP LAYOUT ---
+# --- NEW: GENERATE ANSWER FUNCTION USING COHERE ---
+def generate_answer(user_query, context_chunks):
+    """Sends the query and context to Cohere's Chat model to generate a final answer."""
+    if not context_chunks:
+        return "I couldn't find any relevant information in the library's indexed documents to answer your question."
 
-st.set_page_config(page_title="Ask the Library", layout="wide")
-st.title("❓ Ask the Library")
+    # Format the retrieved documents for Cohere's model
+    documents_for_prompt = [
+        {"title": source, "snippet": content} for content, source in context_chunks
+    ]
+    
+    try:
+        # Use Cohere's chat endpoint with RAG features
+        response = co.chat(
+            message=user_query,
+            documents=documents_for_prompt,
+            prompt_truncation='AUTO',
+            preamble="You are an expert library assistant. Your primary goal is to answer the user's question based *only* on the provided text excerpts (documents). Do not use any outside knowledge. You MUST respond in the same language as the user's question. Cite the sources you use by referencing the title of the document provided."
+        )
+        return response.text
+    except Exception as e:
+        return f"An error occurred with the Cohere API: {e}"
+# ----------------------------------------------------
 
-# Load all text data once and cache it
-all_chunks_data = get_all_chunks(OCR_OUTPUT_DIR)
+# --- Streamlit UI Elements ---
+user_question = st.text_input("What would you like to know?", key="query_input")
 
-st.write(f"Loaded {len(all_chunks_data)} paragraphs from the library's text files.")
-
-user_question = st.text_input("Ask a question about the collection:", "")
-
-if user_question:
-    with st.spinner("Searching for relevant documents and generating an answer..."):
-        # 1. Retrieve
-        relevant_chunks = retrieve_relevant_chunks(user_question, all_chunks_data)
-        
-        if not relevant_chunks:
-            st.warning("Sorry, I couldn't find any documents related to your question.")
-        else:
-            # 2. Augment (Build Prompt)
-            final_prompt = build_prompt(user_question, relevant_chunks)
-            
-            # 3. Generate
-            answer = generate_answer(final_prompt)
+if st.button("Ask", type="primary"):
+    if user_question:
+        with st.spinner("Searching the library and formulating an answer..."):
+            retrieved_chunks = retrieve_relevant_chunks(user_question)
+            answer = generate_answer(user_question, retrieved_chunks)
             
             st.markdown("### Answer")
             st.markdown(answer)
-
-            with st.expander("Show sources used"):
-                for chunk in relevant_chunks:
-                    st.markdown(f"---")
-                    st.markdown(f"**Source:** `{chunk['source']}`")
-                    st.markdown(f"**Text:** {chunk['text']}")
+            
+            if retrieved_chunks:
+                with st.expander("Show Sources Used in Context"):
+                    for content, source in retrieved_chunks:
+                        st.info(f"**Source:** `{source}`\n\n> {content}")
+    else:
+        st.warning("Please enter a question.")
