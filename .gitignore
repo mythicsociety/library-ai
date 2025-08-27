@@ -39,4 +39,5 @@ distributed-ocr/
 .idea/
 
 # Ignore Streamlit secrets file
-.streamlit/secrets.toml
+.streamlit/secrets.tomlembedding_checkpoint.pkl
+*.pkl
